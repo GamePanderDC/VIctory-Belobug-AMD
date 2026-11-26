@@ -2277,8 +2277,13 @@ impl State {
             Some(mb) => mb << 20,
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
-                // (`VICTORY_RESIDENCY=1` with 32 GiB of RAM or less: 128 MiB.)
-                if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
+                if crate::residency::limited_host_ram() {
+                    base.min(128 << 20)
+                } else if crate::residency::tight_host_ram() {
+                    base.min(256 << 20)
+                } else {
+                    base
+                }
             }
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2405,7 +2410,7 @@ impl State {
                 bytes_at_most,
                 crate::residency::pressured(),
                 crate::residency::critical_commit(),
-                crate::residency::limited_host_ram(),
+                crate::residency::tight_host_ram(),
                 crate::texture::live_staging_bytes(),
             )
         };

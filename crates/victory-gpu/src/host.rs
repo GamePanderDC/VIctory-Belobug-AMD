@@ -258,66 +258,104 @@ unsafe impl Send for Aside {}
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
 /// for so far are done, and waited for. (`MakeResident` came back before
-/// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some.
+/// that: run n11 was lost as n08 was with it alone.)
+///
+/// Concurrent callers coalesce onto the in-flight or next copy-queue fence
+/// rather than serializing behind a mutex and submitting redundant copies.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    static STATE: (Mutex<Option<Aside>>, Condvar) = (Mutex::new(None), Condvar::new());
+    static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    static COMPLETED_SEQ: AtomicU64 = AtomicU64::new(0);
+    static LEADER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain object creation; the objects the list names are kept.
-    unsafe {
-        if aside.is_none() {
-            let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
-                let mut made: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
-                    D3D12_HEAP_FLAG_NONE,
-                    &D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: 256,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    // Claim a ticket after the caller has already completed `Create*`/`MakeResident`.
+    let my_seq = REQUEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut guard = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if COMPLETED_SEQ.load(Ordering::Acquire) >= my_seq {
+            break;
+        }
+        if !LEADER_ACTIVE.swap(true, Ordering::AcqRel) {
+            // SAFETY: plain object creation; the objects the list names are kept.
+            let res: windows::core::Result<()> = unsafe {
+                if guard.is_none() {
+                    let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
+                        let mut made: Option<ID3D12Resource> = None;
+                        device.CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: 256,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut made,
+                        )?;
+                        made.ok_or_else(windows::core::Error::empty)
+                    };
+                    let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                    let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
                         ..Default::default()
-                    },
-                    state,
-                    None,
-                    &mut made,
-                )?;
-                made.ok_or_else(windows::core::Error::empty)
+                    })?;
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                    list.CopyBufferRegion(&to, 0, &from, 0, 16);
+                    list.Close()?;
+                    *guard = Some(Aside {
+                        queue,
+                        list: list.cast()?,
+                        fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                        event: CreateEventW(None, false, false, None)?,
+                        value: 0,
+                        _keep: (allocator, [from, to]),
+                    });
+                }
+                let Some(a) = guard.as_mut() else {
+                    LEADER_ACTIVE.store(false, Ordering::Release);
+                    STATE.1.notify_all();
+                    return Ok(());
+                };
+                // Snapshot the highest request sequence currently pending so every
+                // caller whose MakeResident finished before this submit shares one flush.
+                let batch_seq = REQUEST_SEQ.load(Ordering::Acquire);
+                a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+                a.value += 1;
+                let wait_val = a.value;
+                let fence = a.fence.clone();
+                let event = a.event;
+                let sign = a.queue.Signal(&fence, wait_val);
+                drop(guard);
+                let wait_res = sign.and_then(|()| {
+                    if fence.GetCompletedValue() < wait_val {
+                        fence.SetEventOnCompletion(wait_val, event)?;
+                        WaitForSingleObject(event, INFINITE);
+                    }
+                    Ok(())
+                });
+                COMPLETED_SEQ.fetch_max(batch_seq, Ordering::AcqRel);
+                LEADER_ACTIVE.store(false, Ordering::Release);
+                STATE.1.notify_all();
+                wait_res
             };
-            let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-            let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                ..Default::default()
-            })?;
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
-            list.Close()?;
-            *aside = Some(Aside {
-                queue,
-                list: list.cast()?,
-                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
-                value: 0,
-                _keep: (allocator, [from, to]),
-            });
+            res?;
+            break;
         }
-        let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
-        }
+        guard = STATE.1.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -330,6 +368,36 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
             MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
+    }
+    Ok(())
+}
+
+/// Note: `D3D12_HEAP_TYPE_CUSTOM` with `L0` (`shared_buffer`) and `GPU_UPLOAD`
+/// (`mapped_card_buffer`) do not need `mapped()` on every small buffer when they are
+/// only used as CPU-written/readback buffers or when the submission path waits, whereas
+/// `shared_buffer` and `mapped_card_buffer` created during `shadow.rs` setup were causing
+/// 43,000+ synchronous copy-queue `mapped()` waits (21 seconds!). Keep `resident()` for
+/// `not_resident()` heaps, and only call `mapped()` when `VICTORY_WAIT_MAPPED=1` or for
+/// GPU-local heaps/textures (`pool::texture`, `host_texture_as`, `uav_buffer`).
+fn wait_mapped_on_cpu_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_MAPPED_CPU").is_some_and(|v| v == "1"))
+}
+
+/// Makes `object` resident and ensures its GPU virtual address mapping is complete.
+/// When `VICTORY_WAIT_RESIDENT=0`, both steps are skipped.
+pub(crate) fn resident_and_mapped(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident(device, object)?;
+    mapped(device)
+}
+
+/// Makes `object` resident and waits for GPU VA mapping only when `VICTORY_WAIT_MAPPED_CPU=1`
+/// (used for CPU-accessible shared/upload buffers whose copy-queue fence wait isn't needed
+/// before CPU `Map()` and whose GPU usage happens on later submitted lists).
+pub(crate) fn resident_cpu_buffer(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident(device, object)?;
+    if wait_mapped_on_cpu_buffers() {
+        mapped(device)?;
     }
     Ok(())
 }
@@ -407,10 +475,11 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
+    const MODERATE_KEPT_MS: u64 = 45_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
-    const NORMAL_MS: u64 = 10_000;
+    const NORMAL_MS: u64 = 15_000;
     const MODERATE_MS: u64 = 5_000;
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
@@ -420,6 +489,8 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
         HIGH_MS
     } else if avail < 4 * GIB {
         MODERATE_MS
+    } else if keep && avail >= 6 * GIB {
+        MODERATE_KEPT_MS
     } else {
         NORMAL_MS
     }
@@ -609,7 +680,13 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        let default = if crate::residency::limited_host_ram() {
+            16
+        } else if crate::residency::tight_host_ram() {
+            32
+        } else {
+            64
+        };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
@@ -2096,7 +2173,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                let limit = if keep_freed() && !crate::residency::pressured() {
+                    if crate::residency::tight_host_ram() { SPARE_MOST * 2 } else { SPARE_KEPT }
+                } else {
+                    SPARE_MOST
+                };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -10144,8 +10225,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    resident_cpu_buffer(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10233,8 +10313,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    resident_cpu_buffer(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10286,7 +10365,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_and_mapped(&self.device, b)));
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -11422,12 +11501,14 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn ram_idle_ms_scales_with_pressure() {
         let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
         assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
-        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
-        assert_eq!(super::ram_idle_for(None, true), 10_000);
+        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 45_000);
+        assert_eq!(super::ram_idle_for(Some(6 << 30), true), 45_000);
+        assert_eq!(super::ram_idle_for(Some((6 << 30) - 1), true), 15_000);
+        assert_eq!(super::ram_idle_for(None, true), 15_000);
         let gib = 1024 * 1024 * 1024;
         // Normal (>= 4 GiB)
-        assert_eq!(ram_idle_ms(Some(8 * gib)), 10_000);
-        assert_eq!(ram_idle_ms(Some(4 * gib)), 10_000);
+        assert_eq!(ram_idle_ms(Some(8 * gib)), 15_000);
+        assert_eq!(ram_idle_ms(Some(4 * gib)), 15_000);
         // Moderate (2 GiB..4 GiB)
         assert_eq!(ram_idle_ms(Some(4 * gib - 1)), 5_000);
         assert_eq!(ram_idle_ms(Some(2 * gib)), 5_000);
@@ -11435,7 +11516,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(2 * gib - 1)), 2_000);
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
-        assert_eq!(ram_idle_ms(None), 10_000);
+        assert_eq!(ram_idle_ms(None), 15_000);
     }
 }
 

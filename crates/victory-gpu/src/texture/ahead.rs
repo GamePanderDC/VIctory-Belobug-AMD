@@ -103,9 +103,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
+    // (`VICTORY_RESIDENCY=1`: less on its way when host RAM is tight,
     // none while commit is short.)
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = if crate::residency::tight_host_ram() { 48 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0

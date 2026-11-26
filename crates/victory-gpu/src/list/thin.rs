@@ -38,7 +38,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+const CHUNK: usize = 2048;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -144,7 +144,9 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            {
+                held(&READY).push_back(recording.clone());
+            }
             WORK.notify_one();
         }
     }
@@ -232,9 +234,13 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        let mut local_kept: Vec<Vec<u64>> = Vec::new();
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
+                if !local_kept.is_empty() {
+                    inner.kept.append(&mut local_kept);
+                }
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     if inner.waiting_for_back {
@@ -251,18 +257,23 @@ impl Recording {
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-            let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
             if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                self.done.store(true, Release);
-                self.moved.notify_all();
-                drop(inner);
+                let kept = {
+                    let mut inner = held(&self.inner);
+                    inner.kept.push(chunk);
+                    inner.kept.append(&mut local_kept);
+                    inner.closed = true;
+                    let kept = std::mem::take(&mut inner.kept);
+                    self.done.store(true, Release);
+                    self.moved.notify_all();
+                    kept
+                };
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
                 crate::queue::line_moved();
+                return;
             }
+            local_kept.push(chunk);
         }
     }
 }
@@ -305,7 +316,14 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 6))
+        .unwrap_or(6);
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");

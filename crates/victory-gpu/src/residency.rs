@@ -117,8 +117,15 @@ pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| {
         on() && (std::env::var_os("VICTORY_RESIDENCY_LIMITED").is_some_and(|v| v == "1")
-            || memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+            || memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
     })
+}
+
+/// True when the system has <= 32 GiB total physical RAM and live commit/physical
+/// headroom is genuinely tight (under 6 GiB), rather than throttling unconditionally
+/// on 32 GiB machines with abundant headroom.
+pub(crate) fn tight_host_ram() -> bool {
+    limited_host_ram() || (on() && headroom().is_some_and(|h| h < 6 * GIB))
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {

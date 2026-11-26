@@ -1078,7 +1078,6 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             alone_ranges.push((first, last));
         }
     }
-    let mut ahead = held_ahead.take();
     let answers = spread_each(alone_ranges.len(), |r| {
         let (first, last) = alone_ranges[r];
         #[cfg(feature = "diagnostics")]
@@ -1088,6 +1087,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
         found
     });
+    let mut ahead = held_ahead.take();
     for (&(first, last), found) in alone_ranges.iter().zip(answers) {
         if let Some(pages) = found {
             written.extend(pages);
@@ -1576,6 +1576,11 @@ impl Claims {
             port6_count(P6_CLAIMS_MISSED, 1);
         }
         got
+    }
+
+    fn try_one_only(block: usize) -> Option<Claims> {
+        let mut claims = Claims::none();
+        claims.try_one(block).then_some(claims)
     }
 
     fn none() -> Claims {
@@ -2081,8 +2086,23 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
+    let first = at / BLOCK;
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    if port_guard() {
+        let g = guards_shared();
+        let blocks: Vec<usize> = g.held.range(first..last).collect();
+        if blocks.is_empty() {
+            return;
+        }
+        let _claims = Claims::wait_for(&blocks);
+        for block in blocks {
+            g.held.remove(block);
+            PUBLISHED.clear(block);
+        }
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
@@ -2680,7 +2700,15 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
+    let g = if port_guard() {
+        guards_shared()
+    } else {
+        return {
+            let g = guards();
+            (at / BLOCK..=(at + len - 1) / BLOCK)
+                .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+        };
+    };
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
@@ -2860,8 +2888,12 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
                 continue;
             }
             // (No other claim is held here.)
-            let mut claims = Claims::wait_for(&[block]);
-            if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
+            let mut claims = Claims::try_one_only(block);
+            if let Some(ref mut claims) = claims
+                && g.protected.contains(block)
+                && !g.clean.contains(block)
+                && cover(&g, block, block + 1, Some(claims))
+            {
                 g.clean.insert(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
@@ -3197,6 +3229,8 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
     for &block in blocks {
         let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let vp_started = std::time::Instant::now();
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
@@ -3207,12 +3241,12 @@ fn unguard(g: &Guards, blocks: &[usize]) {
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        tally(8, vp_started.elapsed().as_nanos() as u64);
         PROTECTED.clear(block);
     }
     #[cfg(feature = "diagnostics")]
-    if !blocks.is_empty() {
-        tally(8, started.elapsed().as_nanos() as u64);
-    }
+    let _ = started;
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -3342,13 +3376,28 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         }
     }
     {
-        let g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&g, at, end);
+        if !port_guard() {
+            let g = guards();
+            let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+            if pages {
+                WRITTEN[2].fetch_add(guarded, Relaxed);
+            }
+            if mode & 1 != 0 && guarded != 0 {
+                open(&g, at, end);
+            }
+        } else {
+            let g = guards_shared();
+            let first = at / BLOCK;
+            let last = end.div_ceil(BLOCK);
+            let guarded = g.protected.range(first..last).count() as u64;
+            if pages {
+                WRITTEN[2].fetch_add(guarded, Relaxed);
+            }
+            if mode & 1 != 0 && guarded != 0 {
+                drop(g);
+                let g = guards();
+                open(&g, at, end);
+            }
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -3374,9 +3423,28 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
-    let g = guards();
-    let blocks: Vec<usize> =
+    if !port_guard() {
+        let g = guards();
+        let blocks: Vec<usize> =
+            ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
+        #[cfg(feature = "diagnostics")]
+        ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        unguard(&g, &blocks);
+        return;
+    }
+    let g = guards_shared();
+    let mut blocks: Vec<usize> =
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
+    if blocks.is_empty() {
+        return;
+    }
+    blocks.sort_unstable();
+    blocks.dedup();
+    let _claims = Claims::wait_for(&blocks);
+    blocks.retain(|&b| g.protected.contains(b));
+    if blocks.is_empty() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&g, &blocks);
@@ -3657,13 +3725,23 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    let first = at / BLOCK;
     if len != 0 {
-        forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+        let last = at.saturating_add(len).div_ceil(BLOCK);
+        forget_views(first, last);
+        if port_guard() {
+            let g = guards_shared();
+            let has_any = g.protected.range(first..last).next().is_some()
+                || g.absent.range(first..last).next().is_some()
+                || g.foreign.range(first..last).next().is_some();
+            if !has_any {
+                return;
+            }
+        }
+    } else if VIEWS.any(first, first + 1) {
+        forget_views(first, allocation_end(at, at).div_ceil(BLOCK).max(first + 1));
     }
     let mut g = guards();
-    let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
