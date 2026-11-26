@@ -1,7 +1,35 @@
-# VIctory on an RX 7900 XTX
+# VIctory on AMD RDNA (RX 7900 XTX / RX 9070 XT)
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
+A fork of [VIctory](https://github.com/Marvisak/VIctory) (based on [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies.
+
+## Fork Additions Over Upstream (`Belobug/VIctory-Belobug-AMD`)
+
+Commit [`ae34ff2`](../../commit/ae34ff2) adds targeted performance, memory-pressure, and lock-contention optimizations aimed at 16 GB VRAM cards (RX 9070 XT) and 32 GB host RAM systems running the Series X + PC FSR 4K profile:
+
+1. **Coalesced Copy-Queue Residency Waits (`crates/victory-gpu/src/host.rs`)**
+   - Concurrent `host::mapped()` waits are coalesced via `REQUEST_SEQ` / `COMPLETED_SEQ` / `LEADER_ACTIVE` + `Condvar`, eliminating serialized multi-thread copy-queue stalls (~43,600 waits / ~21 s of accumulated stall time in baseline diagnostics).
+   - Skips redundant `mapped()` GPU waits on CPU-accessible `shared_buffer` and `mapped_card_buffer` (`resident_cpu_buffer()`, opt-in `VICTORY_WAIT_MAPPED_CPU=1` to restore old behavior) while preserving `resident_and_mapped()` for GPU-local heaps, textures, and UAV buffers.
+
+2. **Pool Lock Reduction (`crates/victory-gpu/src/pool.rs`, `host.rs`, `resource.rs`)**
+   - Releases `TEXTURES` and `STAGING` mutexes around `CreateHeap`, `upload_buffer`, `resident_and_mapped`, ahead-block allocation, and `Block` drops (`take_from_pool` + `Pool::reclaim` returning `Vec<Block<B>>` to drop outside locks).
+   - Tracks pool block counts lock-free via `BLOCK_COUNTS` and gates test-only `Pool::take` / `take_ripe` / `grow` helpers under `#[cfg(test)]`.
+
+3. **32 GB Host RAM & 16 GB VRAM Residency Budgets (`residency.rs`, `shadow.rs`, `resource.rs`, `draw.rs`, `texture/ahead.rs`, `host.rs`)**
+   - Replaces blanket `<= 32 GiB` RAM throttling in `residency::limited_host_ram()` with `< 24 GiB` plus headroom-aware `tight_host_ram()` (`< 6 GiB` free headroom), scaling `ram_idle_for()`, `bury_lag()`, `give_chunks()`, `texture/ahead.rs` (48 MiB ahead cap when RAM is tight), and `draw.rs` per-frame staging caps (`128`/`256` MiB) and `prefetch_limit()`.
+   - Tunes 16 GiB VRAM budgets (`> 12 GiB` and `< 20 GiB` adapters): lowers `default_card_limits_mb` in `shadow.rs` from `(4, 2048)` to `(2, 1536)` MiB, raises `room_percent()` default from `90` to `92` in `resource.rs`, and lowers `VICTORY_CARD_ROOM_FOR_TARGETS_MB` default from `3072` to `2560` MiB.
+
+4. **Thin Command-List Recording & Thread Scaling (`crates/victory-gpu/src/list/thin.rs`)**
+   - Increases batch chunk size to `CHUNK = 2048`, batches `kept` pushes inside `Recording::run()` (flushing `local_kept` on `closed`), and changes default `VICTORY_THIN_THREADS` to `(available_parallelism / 2).clamp(2, 6)` (6 threads on 6c/12t CPUs) to cut cross-core contention.
+
+5. **Port 6/7 Guard & Journal Contention Reduction (`crates/victory-gpu/src/watch.rs`)**
+   - Under `VICTORY_PORT_GUARD=1`, switches `written_since_taken`, `title_memory_allocated`, `views_mapped`, `kernel_writing`, and `title_memory_freed` to shared `GUARDS` read locks (`guards_shared()`) with per-block `Claims` (and non-blocking `Claims::try_one_only` in `guard_shared`), avoiding global write-lock stalls.
+   - Fixes `ask_rest` (Port 7) `held_ahead` merging and refines per-block `VirtualProtect` timing in `unguard` under `diagnostics`.
+
+6. **Recommended PC FSR 4K Runtime Profile (External Launcher / Env)**
+   - Built against `--console series-x` with `VICTORY_FSR_4K=quality` (2560×1440 → 3840×2160 via `amd_fidelityfx_upscaler_dx12.dll` 4.1.2), `VICTORY_RESIDENCY=1`, `VICTORY_KEEP_SHOWN=2`, `VICTORY_INDIRECT_REST=0`, and renderer ports `1/2/5/6/7` (`VICTORY_PORT_CONSTANTS=1`, `VICTORY_PORT_DESCRIPTORS=1`, `VICTORY_PORT_CBV=1`, `VICTORY_PORT_GUARD=1`, `VICTORY_PORT_JOURNAL=1`).
+
+---
 
 ## The goal
 
